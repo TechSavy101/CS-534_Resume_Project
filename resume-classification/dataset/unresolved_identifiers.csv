@@ -1,1 +1,15 @@
 source_id,class_name,reason_code,count
+12587973,human,residual_employer_town_postal_code,1
+12587973,light_ai,residual_employer_town_postal_code,2
+12587973,heavy_ai,residual_employer_town_postal_code,2
+26480367,human,residual_location_name,1
+26480367,light_ai,residual_location_name,1
+26480367,heavy_ai,residual_location_name,2
+27624540,human,residual_postal_code,2
+27624540,light_ai,residual_postal_code,2
+27624540,human,residual_street_address,1
+27624540,light_ai,residual_street_address,1
+37560528,human,ambiguous_name_candidate,1
+37560528,light_ai,ambiguous_name_candidate,1
+37560528,heavy_ai,ambiguous_name_candidate,1
+37560528,full_ai,ambiguous_name_candidate,2

@@ -1,3 +1,7 @@
-# Extra dependency for run_all.py (Phase 3), on top of requirements.txt.
-# UMAP projections of the MiniLM and BGE test embeddings.
+# Extra dependencies for run_all.py, on top of requirements.txt.
+# UMAP projections of the embedding models' test embeddings.
 umap-learn==0.5.12
+# openai_large: OpenAI Embeddings API (text-embedding-3-large); key read from OPENAI_API_KEY.
+openai==3.60.0
+# Token counting to keep each input within the API's 8,191-token limit.
+tiktoken==0.14.0

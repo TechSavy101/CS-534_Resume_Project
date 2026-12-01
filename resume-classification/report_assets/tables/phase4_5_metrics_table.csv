@@ -1,0 +1,7 @@
+model,condition,selected_C,val_macro_f1,test_macro_f1,test_accuracy,n_train,n_validation,n_test
+minilm,original,10.0,0.700292,0.653562,0.650000,652,84,80
+bge,original,10.0,0.623815,0.698648,0.700000,652,84,80
+openai_large,original,100.0,0.855651,0.772275,0.775000,652,84,80
+minilm,controlled,100.0,0.558250,0.566416,0.562500,652,84,80
+bge,controlled,10.0,0.640223,0.651841,0.662500,652,84,80
+openai_large,controlled,100.0,0.722224,0.775064,0.775000,652,84,80

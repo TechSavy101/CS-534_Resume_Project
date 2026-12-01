@@ -1,17 +1,26 @@
-"""Phase 3: compare length_only, TF-IDF, MiniLM, and BGE on the manifest splits.
+"""Compare length_only, TF-IDF, local encoders, and OpenAI embeddings on the manifest splits.
 
 Every model uses the train/validation/test assignment stored in
-dataset/manifest_all_complete.csv. Logistic regression C is chosen by validation
-macro-F1, and the chosen model (fitted on training data only) is scored once on test.
+dataset/manifest_all_complete.csv, restricted to eligible source groups: any group
+listed in dataset/unresolved_identifiers.csv is dropped whole, for every model.
+Logistic regression C is chosen by validation macro-F1, and the chosen model
+(fitted on training data only) is scored once on test.
 
 Each model runs on two text conditions:
   original    the résumé text as supplied
   controlled  formatting removed (bullets, markup, line breaks, typographic
               characters) and every version in a source group truncated to the
               word count of that group's shortest version
+
+openai_large sends résumé text to the OpenAI Embeddings API. Before any request the
+script requires OPENAI_API_KEY and a de-identification review file whose
+dataset_sha256 matches the current manifest, identifier list, and text files.
 """
 
 import argparse
+import datetime
+import hashlib
+import json
 import math
 import os
 import re
@@ -40,15 +49,34 @@ from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
 from prepare_data import FOLDERS, LABELS, load_dataset, read_csv, write_csv
-from run_experiment import MODELS as EMBEDDING_MODELS
+from run_experiment import MODELS as PHASE3_EMBEDDING_MODELS
 from run_experiment import encode_resumes, save_tsne, split_text
+
+EMBEDDING_MODELS = {  # local sentence-transformers encoders
+    **PHASE3_EMBEDDING_MODELS,
+    "mpnet": "sentence-transformers/all-mpnet-base-v2",
+}
+API_EMBEDDING_MODELS = {  # remote encoders; gated by the de-identification review
+    "openai_large": "text-embedding-3-large",
+}
 
 HERE = Path(__file__).resolve().parent
 SPLITS = ("train", "validation", "test")
-EXPECTED_SIZES = {"train": 668, "validation": 84, "test": 80}
-ALL_MODELS = ("length_only", "tfidf", *EMBEDDING_MODELS)
+EXPECTED_SIZES = {"train": 668, "validation": 84, "test": 80}  # before exclusions
+ALL_MODELS = ("length_only", "tfidf", *EMBEDDING_MODELS, *API_EMBEDDING_MODELS)
 CONDITIONS = ("original", "controlled")
 C_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)
+
+MANIFEST = "manifest_all_complete.csv"
+UNRESOLVED = "unresolved_identifiers.csv"
+REVIEW_FIELDS = ("dataset_sha256", "deidentified", "reviewed_by", "reviewed_on")
+
+OPENAI_MAX_INPUT_TOKENS = 8191      # per input, text-embedding-3-*
+# Per-request caps, whichever is reached first. The API allows 2048 inputs and 300k
+# tokens per request, but its count ran ~1.33x above the local tiktoken count (a batch
+# counted locally under 250k was rejected at 333,228 tokens), so keep a wide margin.
+OPENAI_BATCH_MAX_INPUTS = 64
+OPENAI_BATCH_MAX_TOKENS = 100_000
 
 # scikit-learn 1.6 passes an option newer SciPy no longer accepts; the fit is unaffected.
 warnings.filterwarnings("ignore", message="Unknown solver options: iprint")
@@ -66,10 +94,26 @@ TFIDF_SETTINGS = dict(
 # --------------------------------------------------------------------------- data
 
 
-def load_splits(root, check_sizes):
-    """Return {split: [(source_id, label, text), ...]} after validating the manifest."""
+def load_unresolved(root, known_ids):
+    """Source IDs with unresolved identifiers, or None if the list file is absent."""
+    path = root / UNRESOLVED
+    if not path.exists():
+        return None
+    ids = {row["source_id"].strip() for row in read_csv(path, ("source_id",))}
+    unknown = ids - known_ids
+    if unknown:
+        raise ValueError(f"{path}: source IDs not in the manifest: {sorted(unknown)}")
+    return ids
+
+
+def load_splits(root, check_sizes, exclude_unresolved=True):
+    """Return ({split: [(source_id, label, text), ...]}, excluded source IDs).
+
+    Validates the manifest, then drops every group listed in unresolved_identifiers.csv
+    unless exclude_unresolved is False (local-only analyses that keep the full dataset).
+    """
     rows, _ = load_dataset(root)  # checks paths, unlisted files, 4 nonblank versions per group
-    manifest = read_csv(root / "manifest_all_complete.csv", ("source_id", "class_name", "split"))
+    manifest = read_csv(root / MANIFEST, ("source_id", "class_name", "split"))
 
     split_of = defaultdict(set)
     classes_of = defaultdict(list)
@@ -89,10 +133,26 @@ def load_splits(root, check_sizes):
     if problems:
         raise ValueError("\n".join(problems))
 
+    if check_sizes:
+        sizes = {split: sum(len(classes_of[s]) for s in split_of if split in split_of[s])
+                 for split in SPLITS}
+        if sizes != EXPECTED_SIZES:
+            raise ValueError(f"Split sizes {sizes} differ from expected {EXPECTED_SIZES}")
+
+    if exclude_unresolved:
+        unresolved = load_unresolved(root, set(split_of))
+        excluded = unresolved or set()
+        print(f"Unresolved-identifier list: "
+              f"{'absent' if unresolved is None else f'{len(excluded)} groups excluded'}")
+    else:
+        excluded = set()
+        print("Unresolved-identifier list: not applied (full local dataset)")
+
     by_split = {split: [] for split in SPLITS}
     for row in rows:
-        (split,) = split_of[row[0]]
-        by_split[split].append(row)
+        if row[0] not in excluded:
+            (split,) = split_of[row[0]]
+            by_split[split].append(row)
 
     ids = {split: {row[0] for row in subset} for split, subset in by_split.items()}
     for a, b in (("train", "validation"), ("train", "test"), ("validation", "test")):
@@ -101,19 +161,76 @@ def load_splits(root, check_sizes):
 
     for split, subset in by_split.items():
         counts = {label: sum(row[1] == label for row in subset) for label in LABELS}
-        print(f"{split:>10}: {len(ids[split])} sources, {len(subset)} résumés {counts}")
+        print(f"{split:>10}: {len(ids[split])} eligible sources, {len(subset)} résumés {counts}")
+        if not subset:
+            raise ValueError(f"{split}: no eligible source groups")
         if len(set(counts.values())) != 1:
             raise ValueError(f"{split}: classes are unbalanced {counts}")
-    if check_sizes:
-        sizes = {split: len(subset) for split, subset in by_split.items()}
-        if sizes != EXPECTED_SIZES:
-            raise ValueError(f"Split sizes {sizes} differ from expected {EXPECTED_SIZES}")
-    return by_split
+    return by_split, {sid: next(iter(split_of[sid])) for sid in sorted(excluded)}
+
+
+def dataset_fingerprint(root):
+    """SHA-256 over the manifest, the unresolved-identifier list, and every listed text file."""
+    paths = [MANIFEST, UNRESOLVED]
+    paths += sorted(row["relative_path"] for row in read_csv(root / MANIFEST, ("relative_path",)))
+    digest = hashlib.sha256()
+    for relative in paths:
+        digest.update(relative.encode() + b"\0")
+        digest.update(hashlib.sha256((root / relative).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def require_api_approval(root, review_path):
+    """Refuse unless the dataset carries a matching de-identification review and a key.
+
+    Runs before any client is built or any request is sent.
+    """
+    if not (root / UNRESOLVED).exists():
+        raise ValueError(f"{root / UNRESOLVED} is required before sending text to an API")
+    fingerprint = dataset_fingerprint(root)
+    template = json.dumps({
+        "dataset_sha256": fingerprint, "deidentified": True,
+        "reviewed_by": "<name>", "reviewed_on": "<YYYY-MM-DD>",
+    }, indent=2)
+    hint = (f"\nAfter reviewing that every eligible résumé is de-identified, record it in "
+            f"{review_path} as:\n{template}")
+    try:
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(f"No de-identification review at {review_path}.{hint}") from None
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"Unreadable review file {review_path}: {error}{hint}") from None
+
+    problems = []
+    if not isinstance(review, dict):
+        review = {}
+        problems.append("not a JSON object")
+    missing = [f for f in REVIEW_FIELDS if f not in review]
+    if missing:
+        problems.append(f"missing {missing}")
+    if review.get("deidentified") is not True:
+        problems.append("deidentified is not true")
+    if not str(review.get("reviewed_by", "")).strip() or "<" in str(review.get("reviewed_by")):
+        problems.append("reviewed_by is empty")
+    try:
+        datetime.date.fromisoformat(str(review.get("reviewed_on")))
+    except ValueError:
+        problems.append("reviewed_on is not a YYYY-MM-DD date")
+    if review.get("dataset_sha256") != fingerprint:
+        problems.append("dataset_sha256 does not match the current dataset "
+                        "(the data changed since review, or the review is for another dataset)")
+    if problems:
+        raise ValueError(f"Review file {review_path} rejected: {'; '.join(problems)}.{hint}")
+    if not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise ValueError("OPENAI_API_KEY is not set")
+    print(f"De-identification review accepted: {review['reviewed_by']}, {review['reviewed_on']}, "
+          f"dataset {fingerprint[:12]}…")
+    return {"dataset_sha256": fingerprint, **{f: review[f] for f in REVIEW_FIELDS[1:]}}
 
 
 TYPOGRAPHY = str.maketrans({
     "‘": "'", "’": "'", "“": '"', "”": '"',
-    "–": "-", "—": "-", "−": "-", "…": "...", " ": " ",
+    "–": "-", "—": "-", "−": "-", "…": "...", " ": " ",
 })
 BULLET = re.compile(r"(?m)^\s*(?:[-*+•●▪◦·■‣>]+|#+)\s*")
 MARKUP = re.compile(r"\*\*|__|(?<!\w)[*_](?=\w)|(?<=\w)[*_](?!\w)|`|\|")
@@ -158,7 +275,123 @@ def build_features(model_name, texts_by_split, encoders):
     return encoders(model_name)
 
 
-def make_encoder(embedding_names):
+def make_openai_client():
+    """Build the OpenAI client. Only called after require_api_approval has passed."""
+    import openai
+
+    return openai.OpenAI(api_key=os.environ["OPENAI_API_KEY"], max_retries=5)
+
+
+def pool(chunk_vectors):
+    """Mean of L2-normalized chunk vectors, then L2-normalized (as in encode_resumes)."""
+    vectors = np.asarray(chunk_vectors, dtype=np.float64)
+    vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
+    mean = vectors.mean(axis=0)
+    return mean / np.linalg.norm(mean)
+
+
+def plan_batches(payloads, count_tokens, max_inputs=OPENAI_BATCH_MAX_INPUTS,
+                 max_tokens=OPENAI_BATCH_MAX_TOKENS, max_input_tokens=OPENAI_MAX_INPUT_TOKENS):
+    """Split payloads, in order, into [(batch, batch_tokens)] by cumulative token count.
+
+    A batch closes before adding an input would exceed max_tokens or max_inputs. Every
+    input must already be within max_input_tokens (OpenAIEncoder.chunks ensures this).
+    """
+    if max_input_tokens > max_tokens:
+        raise ValueError("Per-input token limit exceeds the per-request token cap")
+    batches, batch, batch_tokens = [], [], 0
+    for payload in payloads:
+        n = count_tokens(payload)
+        if not 0 < n <= max_input_tokens:
+            raise ValueError(f"Input of {n} tokens is outside 1..{max_input_tokens}")
+        if batch and (len(batch) >= max_inputs or batch_tokens + n > max_tokens):
+            batches.append((batch, batch_tokens))
+            batch, batch_tokens = [], 0
+        batch.append(payload)
+        batch_tokens += n
+    if batch:
+        batches.append((batch, batch_tokens))
+    for batch, batch_tokens in batches:  # final check of exactly what will be sent
+        if len(batch) > max_inputs or batch_tokens > max_tokens:
+            raise RuntimeError(f"Batch of {len(batch)} inputs / {batch_tokens} tokens over the cap")
+    return batches
+
+
+class OpenAIEncoder:
+    """Embeds résumés with the OpenAI Embeddings API at the model's default dimensions.
+
+    Résumés over the per-input token limit are split into token-limited chunks and
+    pooled. Each chunk's vector is cached on disk, keyed by model and exact text, so
+    reruns and plot-only changes do not repeat paid requests.
+    """
+
+    def __init__(self, model_id, cache_dir, client_factory=make_openai_client):
+        import tiktoken
+
+        self.model_id = model_id
+        self.cache_dir = cache_dir / model_id
+        self.client_factory = client_factory
+        self.client = None
+        self.encoding = tiktoken.encoding_for_model(model_id)
+        self.requests = 0
+        self.dimensions = None
+
+    def chunks(self, text):
+        tokens = self.encoding.encode(text)
+        step = OPENAI_MAX_INPUT_TOKENS
+        while True:
+            pieces = [self.encoding.decode(tokens[i:i + step]) for i in range(0, len(tokens), step)]
+            if all(len(self.encoding.encode(p)) <= OPENAI_MAX_INPUT_TOKENS for p in pieces):
+                return pieces
+            step -= 256  # decoding at a split can merge differently; back off and retry
+
+    def cache_path(self, chunk):
+        key = hashlib.sha256(f"{self.model_id}\n{chunk}".encode()).hexdigest()
+        return self.cache_dir / f"{key}.npy"
+
+    def fetch(self, chunks):
+        """Request vectors for uncached chunks, in token- and count-limited batches."""
+        batches = plan_batches(chunks, lambda chunk: len(self.encoding.encode(chunk)))
+
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        for number, (batch, batch_tokens) in enumerate(batches, 1):
+            if self.client is None:
+                self.client = self.client_factory()
+            print(f"  {self.model_id}: request {number}/{len(batches)} "
+                  f"({len(batch)} inputs, {batch_tokens} tokens)", flush=True)
+            response = self.client.embeddings.create(
+                model=self.model_id, input=batch, encoding_format="float"
+            )
+            self.requests += 1
+            data = sorted(response.data, key=lambda item: item.index)
+            if [item.index for item in data] != list(range(len(batch))):
+                raise RuntimeError(f"{self.model_id}: response indices do not match the batch")
+            for chunk, item in zip(batch, data):
+                vector = np.asarray(item.embedding, dtype=np.float32)
+                if self.dimensions is None:
+                    self.dimensions = vector.size
+                if vector.size != self.dimensions or not np.isfinite(vector).all():
+                    raise RuntimeError(f"{self.model_id}: malformed embedding of size {vector.size}")
+                np.save(self.cache_path(chunk), vector)
+
+    def encode(self, texts_by_split):
+        per_text = {s: [self.chunks(t) for t in texts] for s, texts in texts_by_split.items()}
+        unique = dict.fromkeys(c for chunks in per_text.values() for cs in chunks for c in cs)
+        missing = [c for c in unique if not self.cache_path(c).exists()]
+        print(f"Encoding {sum(map(len, texts_by_split.values()))} résumés with {self.model_id}: "
+              f"{len(unique)} chunks, {len(unique) - len(missing)} cached, {len(missing)} to request",
+              flush=True)
+        if missing:
+            self.fetch(missing)
+        vectors = {
+            s: np.stack([pool([np.load(self.cache_path(c)) for c in cs]) for cs in chunks])
+            for s, chunks in per_text.items()
+        }
+        self.dimensions = vectors["train"].shape[1]
+        return vectors
+
+
+def make_encoder(embedding_names, openai_cache, client_factory=make_openai_client):
     """Encode each split once per embedding model.
 
     Chunks are cut per model (not shared across models as in run_experiment.py) so an
@@ -166,10 +399,13 @@ def make_encoder(embedding_names):
     """
     if not embedding_names:
         return None
-    from sentence_transformers import SentenceTransformer
-
     models = {}
     for name in embedding_names:
+        if name in API_EMBEDDING_MODELS:
+            models[name] = OpenAIEncoder(API_EMBEDDING_MODELS[name], openai_cache, client_factory)
+            continue
+        from sentence_transformers import SentenceTransformer
+
         print(f"Loading {EMBEDDING_MODELS[name]} on CPU", flush=True)
         models[name] = SentenceTransformer(
             EMBEDDING_MODELS[name], device="cpu", trust_remote_code=False
@@ -181,15 +417,20 @@ def make_encoder(embedding_names):
         def encoders(name):
             if name not in cache:
                 model = models[name]
-                print(f"Encoding {sum(map(len, texts_by_split.values()))} résumés with {name}", flush=True)
-                cache[name] = {
-                    s: encode_resumes(model, [split_text(t, [model]) for t in texts])
-                    for s, texts in texts_by_split.items()
-                }
+                if name in API_EMBEDDING_MODELS:
+                    cache[name] = model.encode(texts_by_split)
+                else:
+                    print(f"Encoding {sum(map(len, texts_by_split.values()))} résumés with {name}",
+                          flush=True)
+                    cache[name] = {
+                        s: encode_resumes(model, [split_text(t, [model]) for t in texts])
+                        for s, texts in texts_by_split.items()
+                    }
             return cache[name]
 
         return encoders
 
+    encode_all.models = models
     return encode_all
 
 
@@ -281,22 +522,37 @@ def save_umap(name, vectors, rows, seed, path):
 # --------------------------------------------------------------------------- main
 
 
-def main():
+def main(argv=None, client_factory=make_openai_client):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dataset", type=Path, default=HERE / "dataset",
-                        help="Directory containing manifest_all_complete.csv and the class folders")
-    parser.add_argument("--models", nargs="+", choices=ALL_MODELS, default=list(ALL_MODELS))
-    parser.add_argument("--out", type=Path, default=HERE / "results_all")
+                        help=f"Directory containing {MANIFEST}, {UNRESOLVED}, and the class folders")
+    parser.add_argument("--models", nargs="+", choices=ALL_MODELS, default=None,
+                        help=f"Models to run (default: all local models; openai_large "
+                             f"[{API_EMBEDDING_MODELS['openai_large']}] only when named)")
+    parser.add_argument("--out", type=Path, default=None,
+                        help="Output directory (default: results_openai when openai_large is "
+                             "selected, else results_all)")
     parser.add_argument("--no-plots", action="store_true", help="Skip all PNG figures")
     parser.add_argument("--seed", type=int, default=42, help="Seed for UMAP and t-SNE")
     parser.add_argument("--any-split-sizes", action="store_true",
-                        help=f"Do not require split sizes {EXPECTED_SIZES}")
-    args = parser.parse_args()
-    models = list(dict.fromkeys(args.models))
+                        help=f"Do not require manifest split sizes {EXPECTED_SIZES}")
+    parser.add_argument("--deid-review", type=Path, default=None,
+                        help="De-identification review JSON required by openai_large "
+                             "(default: <dataset>/deidentification_review.json)")
+    parser.add_argument("--openai-cache", type=Path, default=HERE / ".openai_embedding_cache",
+                        help="Directory caching OpenAI embeddings (holds vectors of résumé text)")
+    args = parser.parse_args(argv)
+    models = list(dict.fromkeys(args.models or [m for m in ALL_MODELS if m not in API_EMBEDDING_MODELS]))
+    api_models = [m for m in models if m in API_EMBEDDING_MODELS]
     plots = not args.no_plots
+    out = args.out or HERE / ("results_openai" if api_models else "results_all")
+    review_path = args.deid_review or args.dataset / "deidentification_review.json"
 
+    if api_models and out.resolve().name.startswith("results_phase4"):
+        parser.error(f"--out {out} is a Phase 4 directory; API results must be saved separately")
     try:
-        original = load_splits(args.dataset, check_sizes=not args.any_split_sizes)
+        original, excluded = load_splits(args.dataset, check_sizes=not args.any_split_sizes)
+        review = require_api_approval(args.dataset, review_path) if api_models else None
     except (OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
     datasets = {"original": original, "controlled": control_text(original)}
@@ -304,9 +560,9 @@ def main():
     for condition, data in datasets.items():  # same résumés, same order, in every condition
         assert all([r[:2] for r in data[s]] == [r[:2] for r in original[s]] for s in SPLITS), condition
 
-    encode_all = make_encoder([m for m in models if m in EMBEDDING_MODELS])
+    embedding_models = [m for m in models if m in EMBEDDING_MODELS or m in API_EMBEDDING_MODELS]
+    encode_all = make_encoder(embedding_models, args.openai_cache, client_factory)
 
-    out = args.out
     results, val_rows, prediction_rows = [], [], []
     for condition, data in datasets.items():
         texts = {s: [row[2] for row in rows] for s, rows in data.items()}
@@ -334,7 +590,7 @@ def main():
             (out / "confusion").mkdir(parents=True, exist_ok=True)
             write_confusion(out / "confusion" / f"{tag}_confusion", actual, predicted,
                             f"{model} ({condition}) test, C={best['C']:g}", plots)
-            if plots and model in EMBEDDING_MODELS:
+            if plots and model in embedding_models:
                 title = f"{model} ({condition})"
                 save_umap(title, features["test"], data["test"], args.seed,
                           out / "plots" / f"{tag}_umap.png")
@@ -350,6 +606,21 @@ def main():
     write_csv(out / "test_predictions.csv",
               ("model", "condition", "source_id", "true_label", "predicted_label", "correct"),
               prediction_rows)
+    write_csv(out / "excluded_groups.csv", ("source_id", "manifest_split", "reason"),
+              [(sid, split, "unresolved_identifiers") for sid, split in excluded.items()])
+    run_info = {
+        "models": models,
+        "eligible_groups": {s: len({r[0] for r in rows}) for s, rows in original.items()},
+        "excluded_groups": len(excluded),
+        "deidentification_review": review,
+        "api_models": {
+            name: {"model": API_EMBEDDING_MODELS[name],
+                   "dimensions": encode_all.models[name].dimensions,
+                   "requests": encode_all.models[name].requests}
+            for name in api_models
+        },
+    }
+    (out / "run_info.json").write_text(json.dumps(run_info, indent=2) + "\n", encoding="utf-8")
     print(f"\nWrote {len(results)} result rows to {out / 'results_table.csv'}")
 
 

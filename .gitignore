@@ -1,0 +1,44 @@
+# Python / environments
+__pycache__/
+*.pyc
+.venv/
+.venv-*/
+venv/
+env/
+
+# OS/editor
+.DS_Store
+.vscode/
+.idea/
+
+# Secrets
+.env
+*.key
+openai_key*
+api_key*
+
+# Model/API caches
+.cache/
+.openai_embedding_cache/
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# Generated results - keep out of Git
+resume-classification/results/
+resume-classification/results_all/
+resume-classification/results_clean/
+resume-classification/results_quick/
+resume-classification/results_local_204/
+resume-classification/results_phase4_local/
+resume-classification/results_phase4_clean/
+resume-classification/results_phase6/
+resume-classification/results_phase6_bias_checks/
+resume-classification/results_phase7_binoculars/
+resume-classification/results_openai/
+resume-classification/results_openai_three_encoders/
+
+# Keep curated report assets
+!resume-classification/report_assets/
+!resume-classification/report_assets/**
